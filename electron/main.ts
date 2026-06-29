@@ -93,11 +93,12 @@ ipcMain.handle('cmd:iis-reset', async () => {
 });
 
 ipcMain.handle('cmd:open-inetmgr', async () => {
-  return new Promise((resolve) => {
-    exec('start inetmgr', (err, stdout) => {
-      resolve({ success: !err, message: err ? err.message : 'Gerenciador IIS Aberto.' });
-    });
-  });
+  const inetmgrPath = path.join(process.env.SystemRoot || process.env.windir || 'C:\\Windows', 'system32', 'inetsrv', 'inetmgr.exe');
+  if (!fs.existsSync(inetmgrPath)) {
+    return { success: false, message: 'IIS não está instalado no sistema.' };
+  }
+  const error = await shell.openPath(inetmgrPath);
+  return { success: !error, message: error || 'Gerenciador IIS Aberto.' };
 });
 
 ipcMain.handle('cmd:recycle-app-pool', async () => {
@@ -451,7 +452,7 @@ function createAliasDat(exeDir: string, alias: any): void {
   }
 }
 
-function updateRegistryPath(binDir: string): Promise<void> {
+function updateRegistryPath(binDir: string): Promise<{ success: boolean; message: string }> {
   return new Promise((resolve) => {
     const parentDir = path.dirname(binDir);
     const commands = [
@@ -462,12 +463,23 @@ function updateRegistryPath(binDir: string): Promise<void> {
     ];
 
     let completed = 0;
+    const errors: string[] = [];
     for (const cmd of commands) {
-      exec(cmd, () => {
+      exec(cmd, (err) => {
         completed++;
+        if (err) {
+          errors.push(`reg add falhou: ${err.message}`);
+        }
         if (completed === commands.length) {
-          sendLogToWindow('info', `[Registro] Caminho base atualizado para: ${binDir}`);
-          resolve();
+          if (errors.length > 0) {
+            const msg = `[Registro] Erros ao atualizar registro:\n${errors.join('\n')}\nExecute o aplicativo como Administrador.`;
+            sendLogToWindow('error', msg);
+            resolve({ success: false, message: msg });
+          } else {
+            const msg = `[Registro] Caminho base atualizado para: ${binDir}`;
+            sendLogToWindow('info', msg);
+            resolve({ success: true, message: msg });
+          }
         }
       });
     }
@@ -478,7 +490,10 @@ ipcMain.handle('cmd:start-rm', async (_, rmVersion: string, aliasName: string, a
   const exePath = resolveExecutablePath(rmVersion, 'RM.exe');
   if (!exePath || !fs.existsSync(exePath)) return { success: false, message: `RM.exe não encontrado.` };
 
-  await updateRegistryPath(path.dirname(exePath));
+  const regResult = await updateRegistryPath(path.dirname(exePath));
+  if (!regResult.success) {
+    sendLogToWindow('error', `[START RM] ${regResult.message}`);
+  }
 
   const aliasConfig = getAliasConfig(aliasName);
   
@@ -527,7 +542,10 @@ ipcMain.handle('cmd:start-host', async (_, rmVersion: string, aliasName: string,
   });
 
   // Atualiza o registro para evitar que o host vá buscar arquivos em instalações oficiais (ex: RM-SESC)
-  await updateRegistryPath(binDir);
+  const regResult = await updateRegistryPath(binDir);
+  if (!regResult.success) {
+    sendLogToWindow('error', `[START HOST] ${regResult.message}`);
+  }
 
   // ── Deletar _Broker.dat se a opção "Deletar Broker" estiver ativa ──
   if (delBroker) {
@@ -647,16 +665,47 @@ ipcMain.handle('cmd:validate-env', async (_, rmVersion: string) => {
 
 ipcMain.handle('cmd:stop-host', async () => {
   return new Promise((resolve) => {
-    sendLogToWindow('info', `[Serviço] Parando processos do RM (Fast Kill)...`);
-    
-    // Dispara o net stop em background para não travar a UI caso o serviço demore
-    exec('net stop "RM.Host.Service"');
+    sendLogToWindow('info', `[Serviço] Parando processos do RM...`);
 
-    // Executa o taskkill imediatamente (finalização forçada e rápida)
-    const cmd = 'taskkill /F /IM RM.Host.exe /IM RM.Host1.exe /IM RM.Host.Service.exe /IM RM.Host.JobRunner.exe /IM RMHost.exe /IM RM.exe /T';
-    exec(cmd, () => {
-      resolve({ success: true, message: 'Processos finalizados com sucesso.' });
+    let netStopDone = false;
+    let killDone = false;
+    const errors: string[] = [];
+
+    const tryResolve = () => {
+      if (netStopDone && killDone) {
+        const ok = errors.length === 0;
+        resolve({ success: ok, message: ok ? 'Processos finalizados com sucesso.' : errors.join('; ') });
+      }
+    };
+
+    exec('net stop "RM.Host.Service"', (err) => {
+      if (err && !/not started|service name|does not exist/i.test(err.message)) {
+        errors.push(`net stop: ${err.message}`);
+      }
+      netStopDone = true;
+      tryResolve();
     });
+
+    // Mata cada processo individualmente sem /T (evita matar árvore não relacionada)
+    // e usa filtro exato IMAGENAME eq (evita match parcial tipo BACKUP_RM.exe)
+    const targets = [
+      'RM.Host.exe', 'RM.Host1.exe', 'RM.Host.Service.exe',
+      'RM.Host.JobRunner.exe', 'RMHost.exe', 'RM.exe'
+    ];
+
+    let completed = 0;
+    for (const target of targets) {
+      exec(`taskkill /F /FI "IMAGENAME eq ${target}"`, (err) => {
+        completed++;
+        if (err && !/not found|no matching/i.test(err.message)) {
+          errors.push(`${target}: ${err.message}`);
+        }
+        if (completed === targets.length) {
+          killDone = true;
+          tryResolve();
+        }
+      });
+    }
   });
 });
 
